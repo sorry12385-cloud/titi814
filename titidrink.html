@@ -1,0 +1,565 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>大茗本位製茶堂 - 點餐系統</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, query, deleteDoc, doc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- Firebase Config (Rule 3) ---
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'daming-tea-standard';
+
+        // --- Full Menu Data ---
+        const MENU_DATA = [
+            {
+                category: "嚴選茗品",
+                items: [
+                    { name: "玉露青茶", price: 35 },
+                    { name: "桂花青茶", price: 40 },
+                    { name: "炭燒青茶", price: 35 }
+                ]
+            },
+            {
+                category: "牧場直送",
+                items: [
+                    { name: "紅茶拿鐵", price: 70 },
+                    { name: "翡翠拿鐵", price: 70 },
+                    { name: "鐵觀音拿鐵", price: 70 },
+                    { name: "仙草嫩奶", price: 70 },
+                    { name: "珍珠粉粿牛奶", price: 75 }
+                ]
+            },
+            {
+                category: "雲朵奶蓋",
+                items: [
+                    { name: "酪梨奶蓋紅玉", price: 69 },
+                    { name: "酪梨奶蓋翡翠綠", price: 69 },
+                    { name: "酪梨奶蓋烏龍", price: 69 },
+                    { name: "酪梨奶蓋冬瓜露", price: 69 }
+                ]
+            },
+            {
+                category: "經典純粹",
+                items: [
+                    { name: "翡翠綠茶", price: 35 },
+                    { name: "紅玉紅茶", price: 35 },
+                    { name: "御品冬瓜露", price: 35 },
+                    { name: "熟成油切蕎麥", price: 35 },
+                    { name: "冷萃東方美人", price: 55 },
+                    { name: "冷萃半熟金萱", price: 55 }
+                ]
+            },
+            {
+                category: "香醇濃郁",
+                items: [
+                    { name: "玉露奶青/桂花奶青", price: 60 },
+                    { name: "經典奶茶/翡翠奶綠", price: 55 },
+                    { name: "熟成蕎麥奶茶", price: 60 },
+                    { name: "珍珠奶茶", price: 60 },
+                    { name: "烤糖蕎麥燙奶青", price: 69 },
+                    { name: "咖啡粉粿蕎麥奶", price: 69 }
+                ]
+            },
+            {
+                category: "職人手作",
+                items: [
+                    { name: "蘋果玉露青", price: 69 },
+                    { name: "老奶奶的鳳梨田", price: 69 },
+                    { name: "甘蔗玉露青", price: 65 },
+                    { name: "冬瓜玉露青", price: 50 },
+                    { name: "纖榨冬瓜露", price: 55 },
+                    { name: "翡翠多多青", price: 60 },
+                    { name: "檸檬桂花青", price: 69 },
+                    { name: "柳橙翡翠青", price: 69 }
+                ]
+            },
+            {
+                category: "匠人茶點",
+                items: [
+                    { name: "酪梨奶蓋泡芙 (2入)", price: 85 },
+                    { name: "酪梨奶蓋泡芙 (4入)", price: 170 },
+                    { name: "酪梨奶蓋泡芙 (6入)", price: 255 }
+                ]
+            }
+        ];
+
+        // --- State ---
+        let cart = [];
+        let selectedItem = null;
+        let currentUser = null;
+        let allOrdersData = []; // 用於匯出 CSV 的資料暫存
+        let currentCustomization = { sweetness: '微糖', ice: '微冰', toppings: [] };
+
+        // --- Auth Init ---
+        async function initAuth() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (e) {
+                console.error("Auth Fail:", e);
+                showMessage("系統驗證失敗");
+            }
+        }
+
+        window.onload = async () => {
+            await initAuth();
+            onAuthStateChanged(auth, (user) => {
+                currentUser = user;
+                if (user) listenToOrders();
+            });
+            renderMenu();
+            updateCartUI();
+            lucide.createIcons();
+        };
+
+        // --- View Switching ---
+        window.showView = (name) => {
+            ['menu-view', 'cart-view', 'orders-view'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.classList.add('hidden');
+            });
+            const target = document.getElementById(`${name}-view`);
+            if (target) target.classList.remove('hidden');
+            window.scrollTo(0, 0);
+        };
+
+        // --- Render Functions ---
+        function renderMenu() {
+            const container = document.getElementById('menu-container');
+            container.innerHTML = MENU_DATA.map(cat => `
+                <div class="mb-8">
+                    <h2 class="text-lg font-black text-emerald-800 border-l-4 border-emerald-600 pl-3 mb-4">${cat.category}</h2>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        ${cat.items.map(item => `
+                            <div onclick="openModal('${item.name}', ${item.price})" class="bg-white p-4 rounded-2xl border border-stone-200 hover:border-emerald-300 hover:shadow-lg cursor-pointer flex justify-between items-center transition-all group active:scale-95">
+                                <span class="font-bold text-stone-700">${item.name}</span>
+                                <div class="flex items-center gap-3">
+                                    <span class="text-emerald-700 font-black">$${item.price}</span>
+                                    <div class="p-1 bg-emerald-50 text-emerald-700 rounded-lg group-hover:bg-emerald-600 group-hover:text-white transition-colors">
+                                        <i data-lucide="plus" class="w-4 h-4"></i>
+                                    </div>
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+            `).join('');
+            lucide.createIcons();
+        }
+
+        // --- Modal Actions ---
+        window.openModal = (name, price) => {
+            selectedItem = { name, price };
+            currentCustomization = { sweetness: '微糖', ice: '微冰', toppings: [] };
+            document.getElementById('modal-title').innerText = name;
+            document.getElementById('modal-price').innerText = `$${price}`;
+            const modal = document.getElementById('custom-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            updateModalTotal();
+            resetModalOptions();
+        };
+
+        window.closeModal = () => {
+            const modal = document.getElementById('custom-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        };
+
+        function resetModalOptions() {
+            document.querySelectorAll('[data-type="sweetness"]').forEach(btn => {
+                const isDefault = btn.dataset.value === '微糖';
+                btn.classList.toggle('bg-emerald-600', isDefault);
+                btn.classList.toggle('text-white', isDefault);
+                btn.classList.toggle('border-emerald-600', isDefault);
+            });
+            document.querySelectorAll('[data-type="ice"]').forEach(btn => {
+                const isDefault = btn.dataset.value === '微冰';
+                btn.classList.toggle('bg-emerald-600', isDefault);
+                btn.classList.toggle('text-white', isDefault);
+                btn.classList.toggle('border-emerald-600', isDefault);
+            });
+            document.querySelectorAll('[data-topping]').forEach(btn => {
+                btn.classList.remove('bg-emerald-50', 'border-emerald-500');
+            });
+        }
+
+        window.setOption = (type, value) => {
+            currentCustomization[type] = value;
+            document.querySelectorAll(`[data-type="${type}"]`).forEach(btn => {
+                const isMatch = btn.dataset.value === value;
+                btn.classList.toggle('bg-emerald-600', isMatch);
+                btn.classList.toggle('text-white', isMatch);
+                btn.classList.toggle('border-emerald-600', isMatch);
+            });
+        };
+
+        window.toggleTopping = (name, price) => {
+            const idx = currentCustomization.toppings.findIndex(t => t.name === name);
+            if (idx > -1) currentCustomization.toppings.splice(idx, 1);
+            else currentCustomization.toppings.push({ name, price });
+            
+            document.querySelectorAll(`[data-topping="${name}"]`).forEach(btn => {
+                const isSelected = currentCustomization.toppings.some(t => t.name === name);
+                btn.classList.toggle('bg-emerald-50', isSelected);
+                btn.classList.toggle('border-emerald-500', isSelected);
+            });
+            updateModalTotal();
+        };
+
+        function updateModalTotal() {
+            const toppingTotal = currentCustomization.toppings.reduce((s, t) => s + t.price, 0);
+            document.getElementById('modal-total').innerText = `$${selectedItem.price + toppingTotal}`;
+        }
+
+        window.addToCart = () => {
+            const toppingTotal = currentCustomization.toppings.reduce((s, t) => s + t.price, 0);
+            cart.push({
+                ...selectedItem,
+                ...currentCustomization,
+                totalPrice: selectedItem.price + toppingTotal,
+                id: Date.now()
+            });
+            updateCartUI();
+            closeModal();
+            showMessage("已加入購物車");
+        };
+
+        // --- Cart Logic ---
+        function updateCartUI() {
+            document.getElementById('cart-count').innerText = cart.length;
+            document.getElementById('cart-count').classList.toggle('hidden', cart.length === 0);
+            
+            const list = document.getElementById('cart-list');
+            const total = cart.reduce((s, i) => s + i.totalPrice, 0);
+            
+            if (cart.length === 0) {
+                list.innerHTML = '<div class="text-center py-20 text-stone-400 font-medium">購物車目前空空如也</div>';
+                document.getElementById('cart-footer').classList.add('hidden');
+            } else {
+                document.getElementById('cart-footer').classList.remove('hidden');
+                document.getElementById('cart-total-price').innerText = `$${total}`;
+                list.innerHTML = cart.map(item => `
+                    <div class="bg-white p-5 rounded-2xl border border-stone-100 flex justify-between items-center mb-3 shadow-sm">
+                        <div>
+                            <div class="font-black text-stone-800">${item.name}</div>
+                            <div class="text-xs text-stone-500 mt-1">${item.sweetness} / ${item.ice} ${item.toppings.length > 0 ? ' / ' + item.toppings.map(t=>t.name).join(', ') : ''}</div>
+                            <div class="text-emerald-700 font-black mt-1">$${item.totalPrice}</div>
+                        </div>
+                        <button onclick="removeFromCart(${item.id})" class="text-stone-300 hover:text-red-500 p-2"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+                    </div>
+                `).join('');
+            }
+            lucide.createIcons();
+        }
+
+        window.removeFromCart = (id) => {
+            cart = cart.filter(i => i.id !== id);
+            updateCartUI();
+        };
+
+        // --- Firestore Order Logic ---
+        window.submitOrder = async () => {
+            const nameEl = document.getElementById('customer-name');
+            const name = nameEl.value.trim();
+            if (!name) return showMessage("請輸入訂購人姓名");
+            if (cart.length === 0) return showMessage("購物車是空的");
+            if (!currentUser) return showMessage("身分驗證中...");
+
+            const btn = document.getElementById('submit-btn');
+            btn.disabled = true;
+            btn.innerText = "提交中...";
+
+            try {
+                const orderData = {
+                    customerName: name,
+                    items: cart,
+                    totalAmount: cart.reduce((s, i) => s + i.totalPrice, 0),
+                    status: 'pending',
+                    createdAt: serverTimestamp(),
+                    uid: currentUser.uid
+                };
+                
+                const ordersRef = collection(db, 'artifacts', appId, 'public', 'data', 'orders');
+                await addDoc(ordersRef, orderData);
+                
+                cart = [];
+                nameEl.value = '';
+                updateCartUI();
+                showView('orders');
+                showMessage("訂單已成功送出！");
+            } catch (e) {
+                console.error(e);
+                showMessage("送出失敗");
+            } finally {
+                btn.disabled = false;
+                btn.innerText = "確認送出訂單";
+            }
+        };
+
+        function listenToOrders() {
+            const ordersRef = collection(db, 'artifacts', appId, 'public', 'data', 'orders');
+            onSnapshot(ordersRef, (snapshot) => {
+                const orders = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                orders.sort((a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0));
+                
+                // 更新暫存資料供 CSV 匯出
+                allOrdersData = orders;
+
+                const container = document.getElementById('orders-list');
+                if (orders.length === 0) {
+                    container.innerHTML = '<div class="text-center py-20 bg-white rounded-3xl border border-dashed text-stone-400">尚無歷史訂單</div>';
+                } else {
+                    container.innerHTML = orders.map(order => `
+                        <div class="bg-white p-6 rounded-2xl border border-stone-200 mb-4 shadow-sm relative group overflow-hidden">
+                            <div class="flex justify-between items-start mb-4">
+                                <div>
+                                    <div class="flex items-center gap-2 font-black text-emerald-900 text-lg">
+                                        <i data-lucide="user" class="w-4 h-4 text-emerald-600"></i> ${order.customerName}
+                                    </div>
+                                    <div class="text-[10px] text-stone-400 font-mono mt-1 uppercase">ID: ${order.id}</div>
+                                    <div class="text-[10px] text-stone-500 font-bold">${order.createdAt ? new Date(order.createdAt.seconds * 1000).toLocaleString() : '處理中...'}</div>
+                                </div>
+                                <div class="bg-emerald-50 text-emerald-700 text-[10px] px-3 py-1 rounded-full font-black border border-emerald-100">已收單</div>
+                            </div>
+                            <div class="space-y-2 border-l-2 border-emerald-50 pl-4">
+                                ${order.items.map(i => `
+                                    <div class="flex justify-between text-sm">
+                                        <div class="text-stone-700 font-bold">${i.name} <small class="text-stone-400 font-medium">(${i.sweetness}/${i.ice})</small></div>
+                                        <div class="text-stone-600">$${i.totalPrice}</div>
+                                    </div>
+                                `).join('')}
+                            </div>
+                            <div class="mt-4 pt-4 border-t border-stone-50 flex justify-between items-center">
+                                <div class="text-xl font-black text-emerald-900">總額 $${order.totalAmount}</div>
+                                <button onclick="deleteOrder('${order.id}')" class="text-stone-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all">
+                                    <i data-lucide="trash-2" class="w-4 h-4"></i>
+                                </button>
+                            </div>
+                        </div>
+                    `).join('');
+                }
+                lucide.createIcons();
+            });
+        }
+
+        window.deleteOrder = async (id) => {
+            try {
+                await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'orders', id));
+                showMessage("訂單已移除");
+            } catch(e) { console.error(e); }
+        };
+
+        // --- CSV Export Logic ---
+        window.exportToCSV = () => {
+            if (allOrdersData.length === 0) {
+                showMessage("目前無訂單可匯出");
+                return;
+            }
+
+            // CSV Header
+            let csvContent = "\ufeff"; // Add BOM for UTF-8 (Excel friendly)
+            csvContent += "訂單編號,訂購人,下單時間,品項詳情,總金額,狀態\n";
+
+            // Row Data
+            allOrdersData.forEach(order => {
+                const dateStr = order.createdAt ? new Date(order.createdAt.seconds * 1000).toLocaleString('zh-TW').replace(/,/g, ' ') : '處理中';
+                
+                // 品項詳情文字組合
+                const itemsDetail = order.items.map(i => {
+                    const toppings = i.toppings.length > 0 ? ` (+${i.toppings.map(t=>t.name).join(' ')})` : '';
+                    return `${i.name}[${i.sweetness}/${i.ice}]${toppings}`;
+                }).join(' | ');
+
+                const row = [
+                    order.id,
+                    order.customerName.replace(/,/g, ' '),
+                    dateStr,
+                    `"${itemsDetail}"`, // Wrap in quotes to handle separators
+                    order.totalAmount,
+                    "已收單"
+                ];
+                csvContent += row.join(",") + "\n";
+            });
+
+            // Trigger Download
+            const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+            const link = document.createElement("a");
+            const url = URL.createObjectURL(blob);
+            link.setAttribute("href", url);
+            const fileName = `大茗點餐紀錄_${new Date().toISOString().split('T')[0]}.csv`;
+            link.setAttribute("download", fileName);
+            link.style.visibility = 'hidden';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            showMessage("CSV 檔案匯出成功");
+        };
+
+        function showMessage(text) {
+            const box = document.getElementById('message-box');
+            const msgText = document.getElementById('message-text');
+            if (msgText) msgText.innerText = text;
+            if (box) box.classList.remove('hidden');
+            setTimeout(() => { if(box) box.classList.add('hidden'); }, 3000);
+        }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;700;900&display=swap');
+        body { font-family: 'Noto Sans TC', sans-serif; -webkit-tap-highlight-color: transparent; }
+        .hidden { display: none; }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+    </style>
+</head>
+<body class="bg-stone-50 text-slate-800">
+
+    <!-- Header -->
+    <header class="sticky top-0 z-40 bg-white/90 backdrop-blur-md border-b border-stone-200 shadow-sm">
+        <div class="max-w-2xl mx-auto px-4 py-3 flex items-center justify-between">
+            <div class="flex items-center gap-3 cursor-pointer" onclick="showView('menu')">
+                <div class="bg-emerald-700 p-2 rounded-xl shadow-inner transition-transform active:scale-95"><i data-lucide="coffee" class="text-white w-6 h-6"></i></div>
+                <div>
+                    <h1 class="text-lg font-black text-emerald-950 tracking-tight">大茗本位製茶堂</h1>
+                    <p class="text-[10px] text-stone-400 font-bold uppercase tracking-widest mt-1 leading-none">Taiwan Premium Tea</p>
+                </div>
+            </div>
+            <div class="flex gap-2">
+                <button onclick="showView('orders')" class="p-2 text-stone-500 hover:bg-stone-100 rounded-full transition-colors"><i data-lucide="clipboard-list"></i></button>
+                <button onclick="showView('cart')" class="relative p-2 text-emerald-700 hover:bg-emerald-50 rounded-full transition-colors">
+                    <i data-lucide="shopping-cart"></i>
+                    <span id="cart-count" class="absolute top-0 right-0 bg-orange-500 text-white text-[9px] font-black px-1.5 py-0.5 rounded-full border-2 border-white hidden">0</span>
+                </button>
+            </div>
+        </div>
+    </header>
+
+    <main class="max-w-2xl mx-auto px-4 py-8 pb-24">
+        <!-- Menu View -->
+        <div id="menu-view">
+            <div id="menu-container"></div>
+        </div>
+
+        <!-- Cart View -->
+        <div id="cart-view" class="hidden">
+            <div class="flex items-center gap-4 mb-8">
+                <button onclick="showView('menu')" class="p-2 hover:bg-stone-200 rounded-full transition-colors"><i data-lucide="chevron-left"></i></button>
+                <h2 class="text-2xl font-black text-emerald-950">確認餐點</h2>
+            </div>
+            
+            <div id="cart-list" class="space-y-3 mb-8"></div>
+
+            <div id="cart-footer" class="hidden space-y-6">
+                <div class="bg-white p-6 rounded-3xl border border-stone-200 shadow-sm">
+                    <label class="block text-xs font-black text-stone-400 mb-3 uppercase tracking-widest">訂購人姓名</label>
+                    <div class="relative">
+                        <i data-lucide="user" class="absolute left-4 top-3.5 w-5 h-5 text-stone-300"></i>
+                        <input id="customer-name" type="text" placeholder="請輸入姓名" class="w-full pl-12 pr-4 py-4 bg-stone-50 rounded-2xl border-none focus:ring-2 focus:ring-emerald-500 text-lg font-bold">
+                    </div>
+                </div>
+
+                <div class="bg-emerald-900 text-white p-8 rounded-[2.5rem] shadow-2xl relative overflow-hidden">
+                    <div class="flex justify-between items-center mb-8 relative z-10">
+                        <span class="text-emerald-200 font-bold">總計金額</span>
+                        <span id="cart-total-price" class="text-4xl font-black tracking-tighter">$0</span>
+                    </div>
+                    <button id="submit-btn" onclick="submitOrder()" class="w-full py-5 bg-orange-500 hover:bg-orange-600 text-white font-black rounded-2xl shadow-xl active:scale-95 transition-all text-xl">確認送出訂單</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Orders View -->
+        <div id="orders-view" class="hidden">
+            <div class="flex justify-between items-center mb-6">
+                <h2 class="text-2xl font-black text-emerald-950">訂單紀錄</h2>
+                <div class="flex gap-2">
+                    <button onclick="exportToCSV()" class="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 text-white text-xs font-bold rounded-lg shadow-sm hover:bg-emerald-700 transition-colors">
+                        <i data-lucide="download" class="w-3.5 h-3.5"></i>
+                        匯出 CSV
+                    </button>
+                    <button onclick="showView('menu')" class="text-sm text-emerald-700 font-bold border-b border-emerald-700 pb-0.5 hidden sm:block">回菜單</button>
+                </div>
+            </div>
+            <div id="orders-list"></div>
+        </div>
+    </main>
+
+    <!-- Modal (Customization) -->
+    <div id="custom-modal" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm hidden items-end sm:items-center justify-center p-0 sm:p-4 transition-all">
+        <div class="bg-white w-full max-w-md rounded-t-[2.5rem] sm:rounded-[2.5rem] shadow-2xl flex flex-col max-h-[90vh]">
+            <div class="p-8 border-b border-stone-100 flex justify-between items-center">
+                <div>
+                    <h3 id="modal-title" class="text-2xl font-black text-stone-900">品項</h3>
+                    <p id="modal-price" class="text-emerald-700 font-black text-lg mt-1"></p>
+                </div>
+                <button onclick="closeModal()" class="p-3 bg-stone-100 rounded-full hover:bg-stone-200 transition-colors"><i data-lucide="x" class="w-6 h-6 text-stone-500"></i></button>
+            </div>
+            
+            <div class="p-8 space-y-10 overflow-y-auto scrollbar-hide">
+                <!-- Sweetness Selection -->
+                <div>
+                    <h4 class="text-[10px] font-black text-stone-400 uppercase tracking-[0.2em] mb-4">甜度</h4>
+                    <div class="grid grid-cols-3 gap-2">
+                        <button data-type="sweetness" data-value="正常" onclick="setOption('sweetness','正常')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">正常</button>
+                        <button data-type="sweetness" data-value="少糖" onclick="setOption('sweetness','少糖')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">少糖</button>
+                        <button data-type="sweetness" data-value="半糖" onclick="setOption('sweetness','半糖')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">半糖</button>
+                        <button data-type="sweetness" data-value="微糖" onclick="setOption('sweetness','微糖')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">微糖</button>
+                        <button data-type="sweetness" data-value="1分糖" onclick="setOption('sweetness','1分糖')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">1分糖</button>
+                        <button data-type="sweetness" data-value="無糖" onclick="setOption('sweetness','無糖')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">無糖</button>
+                    </div>
+                </div>
+                <!-- Ice Selection -->
+                <div>
+                    <h4 class="text-[10px] font-black text-stone-400 uppercase tracking-[0.2em] mb-4">冰量</h4>
+                    <div class="grid grid-cols-3 gap-2">
+                        <button data-type="ice" data-value="正常" onclick="setOption('ice','正常')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">正常</button>
+                        <button data-type="ice" data-value="少冰" onclick="setOption('ice','少冰')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">少冰</button>
+                        <button data-type="ice" data-value="微冰" onclick="setOption('ice','微冰')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">微冰</button>
+                        <button data-type="ice" data-value="去冰" onclick="setOption('ice','去冰')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">去冰</button>
+                        <button data-type="ice" data-value="溫熱" onclick="setOption('ice','溫熱')" class="py-3 border rounded-xl text-sm border-stone-200 font-bold transition-all active:scale-90">溫熱</button>
+                    </div>
+                </div>
+                <!-- Toppings -->
+                <div>
+                    <h4 class="text-[10px] font-black text-stone-400 uppercase tracking-[0.2em] mb-4">加料</h4>
+                    <div class="space-y-2">
+                        <button data-topping="波霸珍珠" onclick="toggleTopping('波霸珍珠', 10)" class="w-full flex justify-between p-4 border rounded-2xl text-sm border-stone-200 font-bold transition-all active:scale-95"><span>波霸珍珠</span> <span>+$10</span></button>
+                        <button data-topping="蕎麥茶凍" onclick="toggleTopping('蕎麥茶凍', 20)" class="w-full flex justify-between p-4 border rounded-2xl text-sm border-stone-200 font-bold transition-all active:scale-95"><span>蕎麥茶凍</span> <span>+$20</span></button>
+                        <button data-topping="酪梨奶蓋" onclick="toggleTopping('酪梨奶蓋', 35)" class="w-full flex justify-between p-4 border rounded-2xl text-sm border-stone-200 font-bold transition-all active:scale-95"><span>酪梨奶蓋</span> <span>+$35</span></button>
+                        <button data-topping="咖啡粉粿" onclick="toggleTopping('咖啡粉粿', 20)" class="w-full flex justify-between p-4 border rounded-2xl text-sm border-stone-200 font-bold transition-all active:scale-95"><span>咖啡粉粿</span> <span>+$20</span></button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="p-8 bg-stone-50 border-t flex items-center gap-6">
+                <div class="flex-1">
+                    <p class="text-[10px] text-stone-400 font-black uppercase mb-1">小計</p>
+                    <span id="modal-total" class="text-3xl font-black text-emerald-900 tracking-tighter">$0</span>
+                </div>
+                <button onclick="addToCart()" class="flex-[2] py-5 bg-emerald-700 text-white font-black rounded-2xl shadow-xl active:scale-95 transition-all text-lg">加入購物車</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Message -->
+    <div id="message-box" class="fixed bottom-10 left-1/2 -translate-x-1/2 z-[100] hidden">
+        <div class="bg-slate-900/90 backdrop-blur text-white px-8 py-4 rounded-full shadow-2xl flex items-center gap-3">
+            <i data-lucide="check-circle" class="w-5 h-5 text-emerald-400"></i>
+            <span id="message-text" class="font-bold text-sm"></span>
+        </div>
+    </div>
+
+</body>
+</html>
